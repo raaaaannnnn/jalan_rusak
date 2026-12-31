@@ -1,3 +1,4 @@
+import base64
 import glob
 import io
 import json
@@ -37,9 +38,6 @@ CCTV_LIST = {
     ),
     "Bandar Lampung - CCTV 119": (
         "https://seribuwajah.bandarlampungkota.go.id/cctv_119/main_stream.m3u8"
-    ),
-    "Bandar Lampung - CCTV 47": (
-    "https://atcsindonesia.com/api/proxy/cctv/lampung/cctv_47/index.m3u8"
     ),
 }
 DEFAULT_CAMERA_NAME = next(iter(CCTV_LIST))
@@ -221,7 +219,7 @@ class StreamEngine:
             "-vf", "fps=10",
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
-            "-q:v", "5",
+            "-q:v", "7",
             "pipe:1",
         ]
 
@@ -366,7 +364,7 @@ class StreamEngine:
             img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
             annotated = draw_bounding_boxes(img, dets)
             buf = io.BytesIO()
-            annotated.save(buf, format="JPEG", quality=80)
+            annotated.save(buf, format="JPEG", quality=75)
             return buf.getvalue(), status
 
         return raw_jpg, status
@@ -394,7 +392,6 @@ def get_engine(stream_url, camera_name, _examples, api_key):
 # === UI STREAMLIT ===
 st.set_page_config(page_title="Live CCTV Jalan Rusak", page_icon="🛣️", layout="wide")
 st.title("🛣️ Live Monitoring Jalan Raya CCTV (MVP)")
-st.caption(f"CCTV live jalan terus • {len(CCTV_LIST)} kamera unik • Model: `{MODEL_NAME}`")
 
 api_key = get_api_key()
 if not api_key:
@@ -445,11 +442,22 @@ engine.box_duration = box_duration
 col_vid, col_info = st.columns([1.6, 1])
 
 
-@st.fragment(run_every=0.25)
+@st.fragment(run_every=0.35)
 def render_live_video():
     frame, s_status = engine.get_display_frame()
     if frame is not None:
-        st.image(frame, caption=f"{camera_label} • {s_status}", use_container_width=True)
+        b64 = base64.b64encode(frame).decode("utf-8")
+        st.markdown(
+            f"""
+            <div style="background:#111;border-radius:12px;overflow:hidden;border:1px solid #333;">
+                <img src="data:image/jpeg;base64,{b64}" style="width:100%;height:auto;display:block;" />
+            </div>
+            <div style="font-size:0.85rem;color:#9ca3af;margin-top:6px;text-align:center;">
+                {camera_label} • {s_status}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
     else:
         st.info(f"⏳ {s_status}")
 
