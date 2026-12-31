@@ -1,0 +1,8 @@
+streamlit
+google-genai
+python-dotenv
+pillow
+pandas
+imageio-ffmpeg
+requests
+urllib3
