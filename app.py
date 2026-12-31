@@ -3,17 +3,14 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import threading
 import time
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import imageio_ffmpeg
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -37,10 +34,6 @@ CCTV_LIST = {
     "JPO Jl. Gatot Subroto 7 - CCTV 01 (Polda)": (
         "https://dki-jkt.balitower.co.id:7028/"
         "502045_JKP_POLDA_JPO-JL.-GATOT-SUBROTO-7_CCTV-01/tracks-v1/index.fmp4.m3u8"
-    ),
-    "Jl. Gerbang Pemuda C03 - CCTV 03 (Polda)": (
-    "https://dki-jkt.balitower.co.id:7028/"
-    "502160_JKP_POLDA_JL.-GERBANG-PEMUDA-C03_CCTV-01/tracks-v1/index.fmp4.m3u8"
     ),
     "Bandar Lampung - CCTV 119": (
         "https://seribuwajah.bandarlampungkota.go.id/cctv_119/main_stream.m3u8"
@@ -95,6 +88,16 @@ Balas HANYA dalam JSON valid:
   ]
 }
 """.strip()
+
+
+def get_api_key():
+    key = os.getenv("GEMINI_API_KEY")
+    if key:
+        return key
+    try:
+        return st.secrets.get("GEMINI_API_KEY")
+    except Exception:
+        return None
 
 
 def sort_key_example(filepath):
@@ -162,26 +165,15 @@ def draw_bounding_boxes(img, detections):
     return annotated
 
 
-def find_free_port(preferred=8505):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex(("127.0.0.1", preferred)) != 0:
-            return preferred
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 class StreamEngine:
-    def __init__(self, stream_url, camera_name, examples):
+    def __init__(self, stream_url, camera_name, examples, api_key):
         self.stream_url = stream_url
         self.camera_name = camera_name
         self.examples = examples
-        self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        self.client = genai.Client(api_key=api_key)
 
         self.lock = threading.Lock()
-        self.frame_cond = threading.Condition(self.lock)
         self.latest_jpeg = None
-        self.frame_id = 0
         self.stream_status = "Menghubungkan ke CCTV..."
 
         self.active_detections = []
@@ -192,45 +184,9 @@ class StreamEngine:
         self.box_duration = 5
         self.running = True
         self.proc = None
-        self.port = find_free_port(8505)
 
         self.reader_thread = threading.Thread(target=self._read_loop, daemon=True)
-        self.server = self._start_mjpeg_server()
         self.reader_thread.start()
-
-    def _start_mjpeg_server(self):
-        engine = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path.startswith("/stream.mjpg"):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                    self.send_header("Cache-Control", "no-cache, private")
-                    self.end_headers()
-                    last_sent_id = -1
-                    try:
-                        while engine.running:
-                            jpg, fid = engine.wait_for_frame(last_sent_id, timeout=1.0)
-                            if jpg is not None and fid != last_sent_id:
-                                last_sent_id = fid
-                                self.wfile.write(b"--frame\r\n")
-                                self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                                self.wfile.write(f"Content-Length: {len(jpg)}\r\n\r\n".encode())
-                                self.wfile.write(jpg)
-                                self.wfile.write(b"\r\n")
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        pass
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def log_message(self, format, *args):
-                return
-
-        server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        return server
 
     def _build_ffmpeg_cmd(self, extra_flags):
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -262,7 +218,7 @@ class StreamEngine:
             "-flags", "low_delay",
             *extra_flags,
             "-i", self.stream_url,
-            "-vf", "fps=15",
+            "-vf", "fps=10",
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
             "-q:v", "5",
@@ -306,11 +262,9 @@ class StreamEngine:
                             break
                         jpg_bytes = bytes(buf[start : end + 2])
                         del buf[: end + 2]
-                        with self.frame_cond:
+                        with self.lock:
                             self.latest_jpeg = jpg_bytes
-                            self.frame_id += 1
                             self.stream_status = "Live"
-                            self.frame_cond.notify_all()
             except Exception as e:
                 with self.lock:
                     self.stream_status = f"Error stream: {e}"
@@ -398,26 +352,24 @@ class StreamEngine:
             self.active_detections = []
             self.box_expires_at = 0.0
 
-    def wait_for_frame(self, last_id, timeout=1.0):
-        with self.frame_cond:
-            if self.frame_id == last_id:
-                self.frame_cond.wait(timeout=timeout)
+    def get_display_frame(self):
+        with self.lock:
             raw_jpg = self.latest_jpeg
-            fid = self.frame_id
             dets = list(self.active_detections)
             expires = self.box_expires_at
+            status = self.stream_status
 
         if raw_jpg is None:
-            return None, fid
+            return None, status
 
         if dets and time.time() < expires:
             img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
             annotated = draw_bounding_boxes(img, dets)
             buf = io.BytesIO()
             annotated.save(buf, format="JPEG", quality=80)
-            return buf.getvalue(), fid
+            return buf.getvalue(), status
 
-        return raw_jpg, fid
+        return raw_jpg, status
 
     def restart(self, new_url, new_camera_name):
         with self.lock:
@@ -435,16 +387,18 @@ class StreamEngine:
 
 
 @st.cache_resource
-def get_engine(stream_url, camera_name, _examples):
-    return StreamEngine(stream_url, camera_name, _examples)
+def get_engine(stream_url, camera_name, _examples, api_key):
+    return StreamEngine(stream_url, camera_name, _examples, api_key)
 
 
 # === UI STREAMLIT ===
 st.set_page_config(page_title="Live CCTV Jalan Rusak", page_icon="🛣️", layout="wide")
 st.title("🛣️ Live Monitoring Jalan Raya CCTV (MVP)")
+st.caption(f"CCTV live jalan terus • {len(CCTV_LIST)} kamera unik • Model: `{MODEL_NAME}`")
 
-if not os.getenv("GEMINI_API_KEY"):
-    st.error("GEMINI_API_KEY tidak ditemukan di file .env.")
+api_key = get_api_key()
+if not api_key:
+    st.error("GEMINI_API_KEY tidak ditemukan. Tambahkan di `.env` (lokal) atau Streamlit Secrets (cloud).")
     st.stop()
 
 examples = load_examples_raw(EXAMPLE_DIR)
@@ -466,7 +420,6 @@ with st.sidebar:
     else:
         stream_url = CCTV_LIST[selected_cam]
         camera_label = selected_cam
-        st.caption(f"`{stream_url}`")
 
     box_duration = st.slider("Durasi Tampil Kotak (detik)", 2, 30, 5, step=1)
 
@@ -478,14 +431,12 @@ with st.sidebar:
 
     st.divider()
     if st.button("Hapus Riwayat"):
-        if "engine_ready" in st.session_state:
-            eng = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples)
-            with eng.lock:
-                eng.history = []
+        eng = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples, api_key)
+        with eng.lock:
+            eng.history = []
         st.rerun()
 
-engine = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples)
-st.session_state["engine_ready"] = True
+engine = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples, api_key)
 
 if stream_url.strip() and stream_url != engine.stream_url:
     engine.restart(stream_url.strip(), camera_label)
@@ -493,17 +444,18 @@ engine.box_duration = box_duration
 
 col_vid, col_info = st.columns([1.6, 1])
 
+
+@st.fragment(run_every=0.25)
+def render_live_video():
+    frame, s_status = engine.get_display_frame()
+    if frame is not None:
+        st.image(frame, caption=f"{camera_label} • {s_status}", use_container_width=True)
+    else:
+        st.info(f"⏳ {s_status}")
+
+
 with col_vid:
-    st.caption(f"Kamera aktif: **{camera_label}**")
-    mjpeg_url = f"http://127.0.0.1:{engine.port}/stream.mjpg"
-    components.html(
-        f"""
-        <div style="background:#111;border-radius:12px;overflow:hidden;border:1px solid #333;">
-            <img src="{mjpeg_url}" style="width:100%;height:auto;display:block;" alt="Live CCTV Stream" />
-        </div>
-        """,
-        height=430,
-    )
+    render_live_video()
 
 with col_info:
     st.subheader("Kontrol Deteksi")
@@ -522,11 +474,8 @@ with col_info:
             st.toast("Kotak disembunyikan.")
 
     with engine.lock:
-        s_status = engine.stream_status
         res = engine.last_result
         hist = list(engine.history)
-
-    st.caption(f"Stream: **{s_status}**")
 
     if res:
         status_txt = str(res.get("status", "-")).upper()
