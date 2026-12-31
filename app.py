@@ -40,7 +40,7 @@ CCTV_LIST = {
         "https://seribuwajah.bandarlampungkota.go.id/cctv_119/main_stream.m3u8"
     ),
     "Bandar Lampung - CCTV 47": (
-    "https://atcsindonesia.com/api/proxy/cctv/lampung/cctv_47/index.m3u8"
+        "https://atcsindonesia.com/api/proxy/cctv/lampung/cctv_47/index.m3u8"
     ),
 }
 DEFAULT_CAMERA_NAME = next(iter(CCTV_LIST))
@@ -139,6 +139,11 @@ def load_examples_raw(example_dir):
     }
 
 
+@st.cache_resource
+def get_genai_client(api_key):
+    return genai.Client(api_key=api_key)
+
+
 def draw_bounding_boxes(img, detections):
     annotated = img.copy()
     draw = ImageDraw.Draw(annotated)
@@ -179,23 +184,36 @@ def draw_bounding_boxes(img, detections):
     return annotated
 
 
-class StreamEngine:
-    def __init__(self, stream_url, camera_name, examples, api_key):
-        self.stream_url = stream_url
-        self.camera_name = camera_name
-        self.examples = examples
-        self.client = genai.Client(api_key=api_key)
+def classify_frame(client, examples, img):
+    contents = [INSTRUKSI_AWAL]
+    for label in ("normal", "rusak", "berlubang"):
+        for idx, (_, ex_part) in enumerate(examples[label], 1):
+            contents += [f'Contoh kelas "{label}" #{idx}:', ex_part]
+    test_part = pil_to_jpeg_part(img, max_size=640, quality=80)
+    contents += ["GAMBAR UJI:", test_part, INSTRUKSI_AKHIR]
 
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0,
+        ),
+    )
+    data = json.loads(response.text)
+    raw_pred = str(data.get("status", "")).strip().lower()
+    data["status"] = LABEL_MAP.get(raw_pred, raw_pred)
+    if not isinstance(data.get("detections"), list):
+        data["detections"] = []
+    return data
+
+
+class StreamEngine:
+    def __init__(self, stream_url):
+        self.stream_url = stream_url
         self.lock = threading.Lock()
         self.latest_jpeg = None
         self.stream_status = "Menghubungkan ke CCTV..."
-
-        self.active_detections = []
-        self.box_expires_at = 0.0
-        self.last_result = None
-        self.history = []
-
-        self.box_duration = 5
         self.running = True
         self.proc = None
 
@@ -297,113 +315,33 @@ class StreamEngine:
                 self.stream_status = "Menyambung ulang ke CCTV..."
             time.sleep(2)
 
-    def _classify(self, img):
-        contents = [INSTRUKSI_AWAL]
-        for label in ("normal", "rusak", "berlubang"):
-            for idx, (_, ex_part) in enumerate(self.examples[label], 1):
-                contents += [f'Contoh kelas "{label}" #{idx}:', ex_part]
-        test_part = pil_to_jpeg_part(img, max_size=640, quality=80)
-        contents += ["GAMBAR UJI:", test_part, INSTRUKSI_AKHIR]
-
-        response = self.client.models.generate_content(
-            model=MODEL_NAME,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            ),
-        )
-        data = json.loads(response.text)
-        raw_pred = str(data.get("status", "")).strip().lower()
-        data["status"] = LABEL_MAP.get(raw_pred, raw_pred)
-        if not isinstance(data.get("detections"), list):
-            data["detections"] = []
-        return data
-
-    def scan_once(self):
+    def get_latest(self):
         with self.lock:
-            raw_jpg = self.latest_jpeg
-            cam_name = self.camera_name
-
-        if raw_jpg is None:
-            return False, "Frame CCTV belum siap, tunggu sebentar lalu coba lagi."
-
-        img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
-
-        try:
-            res = self._classify(img)
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with self.lock:
-                self.active_detections = res.get("detections", [])
-                self.box_expires_at = time.time() + self.box_duration
-                self.last_result = {"waktu": ts, "kamera": cam_name, **res}
-                self.history.insert(0, {
-                    "waktu": ts,
-                    "kamera": cam_name,
-                    "status": res.get("status", "-"),
-                    "jumlah_kotak": len(res.get("detections", [])),
-                    "severity": res.get("severity", "-"),
-                    "confidence": float(res.get("confidence", 0.0)),
-                    "description": res.get("description", ""),
-                })
-                self.history = self.history[:50]
-            return True, ts
-        except Exception as e:
-            err_msg = str(e)
-            with self.lock:
-                self.last_result = {
-                    "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "kamera": cam_name,
-                    "status": "error",
-                    "severity": "-",
-                    "confidence": 0.0,
-                    "description": f"Error AI: {err_msg}",
-                    "detections": [],
-                }
-            return False, err_msg
-
-    def clear_boxes(self):
-        with self.lock:
-            self.active_detections = []
-            self.box_expires_at = 0.0
-
-    def get_display_frame(self):
-        with self.lock:
-            raw_jpg = self.latest_jpeg
-            dets = list(self.active_detections)
-            expires = self.box_expires_at
-            status = self.stream_status
-
-        if raw_jpg is None:
-            return None, status
-
-        if dets and time.time() < expires:
-            img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
-            annotated = draw_bounding_boxes(img, dets)
-            buf = io.BytesIO()
-            annotated.save(buf, format="JPEG", quality=75)
-            return buf.getvalue(), status
-
-        return raw_jpg, status
-
-    def restart(self, new_url, new_camera_name):
-        with self.lock:
-            self.stream_url = new_url
-            self.camera_name = new_camera_name
-            self.latest_jpeg = None
-            self.active_detections = []
-            self.box_expires_at = 0.0
-            self.stream_status = f"Berpindah ke {new_camera_name}..."
-        if self.proc:
-            try:
-                self.proc.kill()
-            except Exception:
-                pass
+            return self.latest_jpeg, self.stream_status
 
 
 @st.cache_resource
-def get_engine(stream_url, camera_name, _examples, api_key):
-    return StreamEngine(stream_url, camera_name, _examples, api_key)
+def get_engine(stream_url):
+    return StreamEngine(stream_url)
+
+
+# === INISIALISASI STATE PER PENGUNJUNG ===
+if "active_detections" not in st.session_state:
+    st.session_state["active_detections"] = []
+if "box_expires_at" not in st.session_state:
+    st.session_state["box_expires_at"] = 0.0
+if "box_camera_url" not in st.session_state:
+    st.session_state["box_camera_url"] = ""
+if "last_result" not in st.session_state:
+    st.session_state["last_result"] = None
+if "last_annotated_jpeg" not in st.session_state:
+    st.session_state["last_annotated_jpeg"] = None
+if "last_annotated_filename" not in st.session_state:
+    st.session_state["last_annotated_filename"] = "deteksi_jalan.jpg"
+if "history" not in st.session_state:
+    st.session_state["history"] = []
+if "gov_reports" not in st.session_state:
+    st.session_state["gov_reports"] = []
 
 
 # === UI STREAMLIT ===
@@ -419,6 +357,8 @@ examples = load_examples_raw(EXAMPLE_DIR)
 if not all(examples.values()):
     st.error("Folder `examples/` harus berisi minimal 1 gambar untuk masing-masing kelas.")
     st.stop()
+
+client = get_genai_client(api_key)
 
 with st.sidebar:
     st.header("Pilih & Atur CCTV")
@@ -438,32 +378,74 @@ with st.sidebar:
     box_duration = st.slider("Durasi Tampil Kotak (detik)", 2, 30, 5, step=1)
 
     st.divider()
-    st.subheader("Referensi Aktif")
-    st.write(f"- **normal**: {len(examples['normal'])} gambar")
-    st.write(f"- **rusak**: {len(examples['rusak'])} gambar")
-    st.write(f"- **berlubang**: {len(examples['berlubang'])} gambar")
+    st.subheader("Laporkan ke Pemerintah (Dummy)")
+    last_res = st.session_state["last_result"]
+    default_status = str(last_res.get("status", "belum dideteksi")).upper() if last_res else "BELUM DIDETEKSI"
+    default_note = last_res.get("description", "") if last_res else ""
+
+    with st.form("form_lapor_pemerintah", clear_on_submit=True):
+        st.caption(f"Kamera: **{camera_label}**")
+        st.caption(f"Status terakhir: **{default_status}**")
+        keterangan_lapor = st.text_area(
+            "Tulis Keterangan Laporan",
+            value=default_note,
+            placeholder="Contoh: Lubang cukup dalam di lajur kiri dekat persimpangan...",
+            height=90,
+        )
+        submitted = st.form_submit_button("🚨 Kirim Laporan", use_container_width=True)
+        if submitted:
+            waktu_lapor = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            st.session_state["gov_reports"].insert(0, {
+                "waktu_lapor": waktu_lapor,
+                "kamera": camera_label,
+                "status": default_status,
+                "keterangan": keterangan_lapor.strip() or "(tanpa keterangan)",
+            })
+            st.session_state["gov_reports"] = st.session_state["gov_reports"][:50]
+            st.success(f"Laporan dummy terkirim pada {waktu_lapor}.")
+
+    if st.session_state["gov_reports"]:
+        with st.expander(f"Lihat Laporan Terkirim ({len(st.session_state['gov_reports'])})"):
+            for r in st.session_state["gov_reports"][:5]:
+                st.write(f"**{r['waktu_lapor']}** — {r['kamera']} (`{r['status']}`)")
+                st.caption(r["keterangan"])
 
     st.divider()
     if st.button("Hapus Riwayat"):
-        eng = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples, api_key)
-        with eng.lock:
-            eng.history = []
+        st.session_state["history"] = []
+        st.session_state["last_result"] = None
+        st.session_state["last_annotated_jpeg"] = None
+        st.session_state["gov_reports"] = []
         st.rerun()
 
-engine = get_engine(DEFAULT_STREAM_URL, DEFAULT_CAMERA_NAME, examples, api_key)
+active_url = stream_url.strip() or DEFAULT_STREAM_URL
+engine = get_engine(active_url)
 
-if stream_url.strip() and stream_url != engine.stream_url:
-    engine.restart(stream_url.strip(), camera_label)
-engine.box_duration = box_duration
+# Bersihkan kotak lama jika user ini pindah kamera
+if st.session_state["box_camera_url"] != active_url:
+    st.session_state["active_detections"] = []
+    st.session_state["box_expires_at"] = 0.0
+    st.session_state["box_camera_url"] = active_url
 
 col_vid, col_info = st.columns([1.6, 1])
 
 
 @st.fragment(run_every=0.12)
 def render_live_video():
-    frame, s_status = engine.get_display_frame()
-    if frame is not None:
-        b64 = base64.b64encode(frame).decode("utf-8")
+    raw_jpg, s_status = engine.get_latest()
+    if raw_jpg is not None:
+        dets = st.session_state["active_detections"]
+        expires = st.session_state["box_expires_at"]
+        if dets and time.time() < expires:
+            img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
+            annotated = draw_bounding_boxes(img, dets)
+            buf = io.BytesIO()
+            annotated.save(buf, format="JPEG", quality=75)
+            display_bytes = buf.getvalue()
+        else:
+            display_bytes = raw_jpg
+
+        b64 = base64.b64encode(display_bytes).decode("utf-8")
         st.markdown(
             f"""
             <div style="background:#111;border-radius:12px;overflow:hidden;border:1px solid #333;">
@@ -487,20 +469,71 @@ with col_info:
     b1, b2 = st.columns(2)
     with b1:
         if st.button("🔍 Deteksi Sekarang", type="primary", use_container_width=True):
-            with st.spinner("Menganalisis frame CCTV..."):
-                ok, info = engine.scan_once()
-            if ok:
-                st.success(f"Selesai ({info}) — kotak tampil {box_duration} detik.")
+            raw_jpg, _ = engine.get_latest()
+            if raw_jpg is None:
+                st.error("Frame CCTV belum siap, tunggu sebentar lalu coba lagi.")
             else:
-                st.error(info)
+                with st.spinner("Menganalisis frame CCTV..."):
+                    try:
+                        img = Image.open(io.BytesIO(raw_jpg)).convert("RGB")
+                        res = classify_frame(client, examples, img)
+                        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        dets = res.get("detections", [])
+
+                        annotated_img = draw_bounding_boxes(img, dets) if dets else img
+                        buf_save = io.BytesIO()
+                        annotated_img.save(buf_save, format="JPEG", quality=90)
+
+                        st.session_state["active_detections"] = dets
+                        st.session_state["box_expires_at"] = time.time() + box_duration
+                        st.session_state["box_camera_url"] = active_url
+                        st.session_state["last_annotated_jpeg"] = buf_save.getvalue()
+                        st.session_state["last_annotated_filename"] = f"deteksi_{ts_file}.jpg"
+                        st.session_state["last_result"] = {
+                            "waktu": ts,
+                            "kamera": camera_label,
+                            **res,
+                        }
+                        st.session_state["history"].insert(0, {
+                            "waktu": ts,
+                            "kamera": camera_label,
+                            "status": res.get("status", "-"),
+                            "jumlah_kotak": len(dets),
+                            "severity": res.get("severity", "-"),
+                            "confidence": float(res.get("confidence", 0.0)),
+                            "description": res.get("description", ""),
+                        })
+                        st.session_state["history"] = st.session_state["history"][:50]
+                        st.success(f"Selesai ({ts}) — kotak tampil {box_duration} detik.")
+                    except Exception as e:
+                        st.session_state["last_result"] = {
+                            "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "kamera": camera_label,
+                            "status": "error",
+                            "severity": "-",
+                            "confidence": 0.0,
+                            "description": f"Error AI: {e}",
+                            "detections": [],
+                        }
+                        st.error(str(e))
     with b2:
         if st.button("🧹 Sembunyikan Kotak", use_container_width=True):
-            engine.clear_boxes()
+            st.session_state["active_detections"] = []
+            st.session_state["box_expires_at"] = 0.0
             st.toast("Kotak disembunyikan.")
 
-    with engine.lock:
-        res = engine.last_result
-        hist = list(engine.history)
+    if st.session_state["last_annotated_jpeg"] is not None:
+        st.download_button(
+            label="💾 Simpan Gambar Deteksi",
+            data=st.session_state["last_annotated_jpeg"],
+            file_name=st.session_state["last_annotated_filename"],
+            mime="image/jpeg",
+            use_container_width=True,
+        )
+
+    res = st.session_state["last_result"]
+    hist = st.session_state["history"]
 
     if res:
         status_txt = str(res.get("status", "-")).upper()
@@ -519,3 +552,8 @@ if hist:
     st.divider()
     st.subheader("Riwayat Deteksi")
     st.dataframe(pd.DataFrame(hist), use_container_width=True, hide_index=True)
+
+if st.session_state["gov_reports"]:
+    st.divider()
+    st.subheader("Riwayat Laporan Pemerintah (Dummy)")
+    st.dataframe(pd.DataFrame(st.session_state["gov_reports"]), use_container_width=True, hide_index=True)
