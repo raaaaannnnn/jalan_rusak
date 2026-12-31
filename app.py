@@ -555,5 +555,5 @@ if hist:
 
 if st.session_state["gov_reports"]:
     st.divider()
-    st.subheader("Riwayat Laporan Pemerintah (Dummy)")
+    st.subheader("Riwayat Laporan Pemerintah")
     st.dataframe(pd.DataFrame(st.session_state["gov_reports"]), use_container_width=True, hide_index=True)
