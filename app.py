@@ -104,6 +104,15 @@ def sort_key_example(filepath):
     return int(m.group(1)) if m else 1
 
 
+def pil_to_jpeg_part(img, max_size=512, quality=75):
+    copy = img.copy()
+    copy.thumbnail((max_size, max_size))
+    buf = io.BytesIO()
+    copy.save(buf, format="JPEG", quality=quality)
+    return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+
+
+@st.cache_resource
 def load_examples_raw(example_dir):
     def _load(prefix):
         pattern = os.path.join(example_dir, f"{prefix}*")
@@ -114,7 +123,11 @@ def load_examples_raw(example_dir):
             ),
             key=sort_key_example,
         )
-        return [(os.path.basename(f), Image.open(f).convert("RGB").copy()) for f in files]
+        items = []
+        for f in files:
+            img = Image.open(f).convert("RGB")
+            items.append((os.path.basename(f), pil_to_jpeg_part(img, max_size=512, quality=75)))
+        return items
 
     return {
         "normal": _load("contoh_normal"),
@@ -216,10 +229,10 @@ class StreamEngine:
             "-flags", "low_delay",
             *extra_flags,
             "-i", self.stream_url,
-            "-vf", "fps=10",
+            "-vf", "fps=12,scale=640:-2",
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
-            "-q:v", "7",
+            "-q:v", "8",
             "pipe:1",
         ]
 
@@ -284,9 +297,10 @@ class StreamEngine:
     def _classify(self, img):
         contents = [INSTRUKSI_AWAL]
         for label in ("normal", "rusak", "berlubang"):
-            for idx, (_, ex_img) in enumerate(self.examples[label], 1):
-                contents += [f'Contoh kelas "{label}" #{idx}:', ex_img]
-        contents += ["GAMBAR UJI:", img, INSTRUKSI_AKHIR]
+            for idx, (_, ex_part) in enumerate(self.examples[label], 1):
+                contents += [f'Contoh kelas "{label}" #{idx}:', ex_part]
+        test_part = pil_to_jpeg_part(img, max_size=640, quality=80)
+        contents += ["GAMBAR UJI:", test_part, INSTRUKSI_AKHIR]
 
         response = self.client.models.generate_content(
             model=MODEL_NAME,
@@ -442,7 +456,7 @@ engine.box_duration = box_duration
 col_vid, col_info = st.columns([1.6, 1])
 
 
-@st.fragment(run_every=0.35)
+@st.fragment(run_every=0.25)
 def render_live_video():
     frame, s_status = engine.get_display_frame()
     if frame is not None:
