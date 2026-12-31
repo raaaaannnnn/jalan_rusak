@@ -459,7 +459,7 @@ engine.box_duration = box_duration
 col_vid, col_info = st.columns([1.6, 1])
 
 
-@st.fragment(run_every=0.25)
+@st.fragment(run_every=0.12)
 def render_live_video():
     frame, s_status = engine.get_display_frame()
     if frame is not None:
