@@ -39,6 +39,9 @@ CCTV_LIST = {
     "Bandar Lampung - CCTV 119": (
         "https://seribuwajah.bandarlampungkota.go.id/cctv_119/main_stream.m3u8"
     ),
+    "Bandar Lampung - CCTV 47": (
+    "https://atcsindonesia.com/api/proxy/cctv/lampung/cctv_47/index.m3u8"
+    ),
 }
 DEFAULT_CAMERA_NAME = next(iter(CCTV_LIST))
 DEFAULT_STREAM_URL = CCTV_LIST[DEFAULT_CAMERA_NAME]
@@ -229,7 +232,7 @@ class StreamEngine:
             "-flags", "low_delay",
             *extra_flags,
             "-i", self.stream_url,
-            "-vf", "fps=12,scale=640:-2",
+            "-vf", "fps=20,scale=640:-2",
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
             "-q:v", "8",
